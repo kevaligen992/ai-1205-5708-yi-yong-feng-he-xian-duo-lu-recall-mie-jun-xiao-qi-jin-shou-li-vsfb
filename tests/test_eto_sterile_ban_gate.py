@@ -182,7 +182,7 @@ class TestEtOSterileBanGate(unittest.TestCase):
         self.assertEqual(b1.cache_misses, 1)
         self.assertEqual(b2.cache_hits, 1)
 
-        evicted = self.gate.invalidate_for_policy(policy_version=2, policy_hash="h2")
+        evicted = self.gate.invalidate_for_policy(policy_id="CSSD-TEST", policy_version=2, policy_hash="h2")
         self.assertEqual(evicted, 1)
         self.assertEqual(self.gate.cached_size, 0)
 

@@ -26,6 +26,7 @@ class NeedleBM25Service:
         record_fields: dict[str, dict[str, tuple[str, ...]]],
         policy_version: int = 1,
         policy_hash: str = "init",
+        policy_id: str = "",
     ) -> str:
         """Index normalized suture catalog records and bind active policy version/hash."""
         return self._index.build(
@@ -33,6 +34,7 @@ class NeedleBM25Service:
             record_fields=record_fields,
             policy_version=policy_version,
             policy_hash=policy_hash,
+            policy_id=policy_id,
         )
 
     def recall(
@@ -42,6 +44,7 @@ class NeedleBM25Service:
         top_k: int = 12,
         policy_version: int = 1,
         policy_hash: str = "init",
+        policy_id: str = "",
     ) -> BM25RecallResult:
         """Execute field-weighted BM25+ recall with policy-hash cache validation."""
         return self._index.search(
@@ -50,11 +53,12 @@ class NeedleBM25Service:
             top_k=top_k,
             policy_version=policy_version,
             policy_hash=policy_hash,
+            policy_id=policy_id,
         )
 
-    def invalidate_for_policy(self, policy_version: int, policy_hash: str) -> int:
+    def invalidate_for_policy(self, policy_id: str, policy_version: int, policy_hash: str) -> int:
         """Invalidate cached BM25 query results upon upstream EtO policy change."""
-        return self._index.invalidate_for_policy(policy_version, policy_hash)
+        return self._index.invalidate_for_policy(policy_id, policy_version, policy_hash)
 
     def cache_stats(self) -> BM25CacheStats:
         """Expose cache hit/miss/invalidation statistics."""

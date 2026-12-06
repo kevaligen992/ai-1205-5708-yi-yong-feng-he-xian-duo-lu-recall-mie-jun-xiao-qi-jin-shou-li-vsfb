@@ -17,6 +17,7 @@ from surgical_suture_recall.core import (
 from surgical_suture_recall.sterile_policy_store.contracts import (
     EtORecallRule,
     PolicyPublishRequest,
+    PolicyVersionHistoryEntry,
     SterilePolicySnapshot,
     WindowOverlapWarning,
 )
@@ -164,6 +165,13 @@ class SterilePolicyWALRepository:
                             rule.reason,
                         ),
                     )
+                conn.execute(
+                    """
+                    INSERT INTO policy_version_history (policy_id, version, policy_hash, committed_at)
+                    VALUES (?, ?, ?, ?)
+                    """,
+                    (snapshot.policy_id, snapshot.version, snapshot.policy_hash, now_iso),
+                )
                 conn.execute("COMMIT")
             except Exception:
                 if conn.in_transaction:
@@ -202,6 +210,28 @@ class SterilePolicyWALRepository:
                 if conn.in_transaction:
                     conn.execute("ROLLBACK")
                 raise
+
+    def fetch_version_history(self, policy_id: str) -> list[PolicyVersionHistoryEntry]:
+        """List all actually-committed versions of a policy in ascending version order."""
+        with self._db.connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT policy_id, version, policy_hash, committed_at
+                FROM policy_version_history
+                WHERE policy_id = ?
+                ORDER BY version ASC
+                """,
+                (policy_id,),
+            ).fetchall()
+        return [
+            PolicyVersionHistoryEntry(
+                policy_id=str(r["policy_id"]),
+                version=int(r["version"]),
+                policy_hash=str(r["policy_hash"]),
+                committed_at=str(r["committed_at"]),
+            )
+            for r in rows
+        ]
 
     def fetch_active_snapshot(self, policy_id: str) -> SterilePolicySnapshot | None:
         """Read current active policy snapshot from SQLite."""

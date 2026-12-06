@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import uuid
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any
@@ -10,6 +11,7 @@ from typing import Any
 from surgical_suture_recall.core import (
     StaleVersionError,
     SterileSQLiteStore,
+    SutureRecallError,
     load_json_file,
     resolve_writable_dir,
 )
@@ -28,6 +30,10 @@ from surgical_suture_recall.suture_ips_calibrator import (
 from surgical_suture_recall.suture_recall_audit import (
     QueryEvalCase,
     SutureRecallAuditService,
+)
+from surgical_suture_recall.suture_requisition import (
+    AuditProgressSnapshot,
+    SutureRequisitionService,
 )
 from surgical_suture_recall.suture_spec_lexer import (
     SutureSpecLexerService,
@@ -100,12 +106,19 @@ class SutureProcurementPipeline:
         self.ips_calibrator = SutureIPSCalibratorService(config=ips_cfg)
         self.policy_store = SterilePolicyService(db_store=self._db_store, snapshot_dir=state_dir)
         self.audit = SutureRecallAuditService(db_store=self._db_store, receipt_dir=state_dir)
+        self.requisition_svc = SutureRequisitionService()
 
         # Wire cross-module propagation: policy publish invalidates M4/M5/M2 and logs to M7
         self.policy_store.register_cache_target("eto_sterile_ban_gate", self.sterile_gate)
         self.policy_store.register_cache_target("suture_ips_calibrator", self.ips_calibrator)
         self.policy_store.register_cache_target("needle_bm25_recall", self.bm25)
         self.policy_store.set_audit_sink(self.audit)
+
+        strat_raw = self._raw_config.get("strategies", {})
+        self._strategies: dict[str, str] = {
+            "primary": str(strat_raw.get("primary", "CSSD-ETO-POLICY-2026")),
+            "auxiliary": str(strat_raw.get("auxiliary", "CSSD-ETO-POLICY-AUX-2026")),
+        }
 
         self._records: list[SutureSpecRecord] = []
         self._records_by_sku: dict[str, SutureSpecRecord] = {}
@@ -122,6 +135,8 @@ class SutureProcurementPipeline:
             self._policy_events = load_json_file(events_path)
             if "initial_policy" in self._policy_events:
                 self.policy_store.ensure_baseline_policy(self._policy_events["initial_policy"])
+            if "auxiliary_policy" in self._policy_events:
+                self.policy_store.ensure_baseline_policy(self._policy_events["auxiliary_policy"])
 
         policy = self.active_policy
         if catalog_path.is_file():
@@ -160,6 +175,7 @@ class SutureProcurementPipeline:
             record_fields=field_map,
             policy_version=snap.version,
             policy_hash=snap.policy_hash,
+            policy_id=snap.policy_id,
         )
         self.tissue_vec.index_catalog(self._records)
         return len(self._records)
@@ -195,6 +211,7 @@ class SutureProcurementPipeline:
             top_k=recall_depth,
             policy_version=policy.version,
             policy_hash=policy.policy_hash,
+            policy_id=policy.policy_id,
         )
         dense_res = self.tissue_vec.recall(parsed_query=parsed, top_k=recall_depth)
         gate_batch = self.sterile_gate.evaluate_candidates(
@@ -212,6 +229,7 @@ class SutureProcurementPipeline:
             policy_version=policy.version,
             policy_hash=policy.policy_hash,
             top_k=top_k,
+            policy_id=policy.policy_id,
         )
         audit_rec = self.audit.record_procurement_run(
             query_id=query_id,
@@ -257,6 +275,264 @@ class SutureProcurementPipeline:
         """Publish a new EtO policy version and propagate invalidation across modules."""
         req = PolicyPublishRequest.from_dict(payload)
         return self.policy_store.publish_policy(req)
+
+    @property
+    def strategy_channels(self) -> dict[str, str]:
+        """Expose the requisition strategy channel registry (primary/auxiliary)."""
+        return dict(self._strategies)
+
+    def resolve_strategy_policy(self, strategy: str | None) -> SterilePolicySnapshot:
+        """Resolve a requisition strategy channel to its active policy snapshot."""
+        key = (strategy or "primary").strip().lower()
+        policy_id = self._strategies.get(key)
+        if policy_id is None:
+            raise SutureRecallError(
+                "UNKNOWN_STRATEGY",
+                f"未知请领策略通道: {strategy}",
+                {"known_strategies": sorted(self._strategies)},
+            )
+        snap = self.policy_store.get_active_snapshot(policy_id)
+        if snap is None:
+            raise SutureRecallError(
+                "STRATEGY_NOT_PUBLISHED",
+                f"请领策略 {key} 对应策略 {policy_id} 尚未发布，无法用于请领",
+                {"strategy": key, "policy_id": policy_id},
+            )
+        return snap
+
+    def _audit_progress_snapshot(self, policy: SterilePolicySnapshot) -> AuditProgressSnapshot:
+        """Assemble regulator-audit progress for the given policy version."""
+        verified = self.audit.fetch_verified_lots(policy.policy_id, policy.version)
+        catalog_lots = tuple(sorted({r.lot_no for r in self._records}))
+        return self.requisition_svc.compute_progress(
+            policy_id=policy.policy_id,
+            policy_version=policy.version,
+            verified_lots=verified,
+            catalog_lots=catalog_lots,
+        )
+
+    def requisition(
+        self,
+        query_text: str,
+        department: str = "GENERAL_SURGERY",
+        check_timestamp: str | None = None,
+        top_k: int = 5,
+        recall_depth: int = 16,
+        requisition_id: str | None = None,
+        purpose: str = "DEPARTMENT_RESTOCK",
+        strategy: str = "primary",
+    ) -> dict[str, Any]:
+        """Requisition （请领） entry: purpose/progress-driven ban scope with dual manifests."""
+        policy = self.resolve_strategy_policy(strategy)
+        strategy_key = (strategy or "primary").strip().lower()
+        ts = check_timestamp or self._reference_ts
+        req_id = requisition_id or f"REQ-{uuid.uuid4().hex[:12].upper()}"
+
+        try:
+            progress = self._audit_progress_snapshot(policy)
+            scope_decision = self.requisition_svc.resolve_scope(purpose, progress)
+        except ValueError as exc:
+            raise SutureRecallError(
+                "UNKNOWN_REQUISITION_PURPOSE",
+                f"未知请领用途: {purpose}",
+                {"known_purposes": ["SURGERY_PREP", "DEPARTMENT_RESTOCK", "REGULATOR_AUDIT"]},
+            ) from exc
+
+        parsed = self.lexer.parse_query(query_text)
+        q_fields = self.lexer.extract_query_fields(parsed)
+        bm25_res = self.bm25.recall(
+            parsed_query=parsed,
+            query_fields=q_fields,
+            top_k=recall_depth,
+            policy_version=policy.version,
+            policy_hash=policy.policy_hash,
+            policy_id=policy.policy_id,
+        )
+        dense_res = self.tissue_vec.recall(parsed_query=parsed, top_k=recall_depth)
+
+        if scope_decision.evaluate_full_catalog:
+            gate_records = self._records
+        else:
+            candidate_skus = {h.sku_id for h in bm25_res.hits} | {h.sku_id for h in dense_res.hits}
+            gate_records = [r for r in self._records if r.sku_id in candidate_skus]
+        gate_batch = self.sterile_gate.evaluate_candidates(
+            records=gate_records,
+            policy=policy,
+            check_timestamp=ts,
+            department=department,
+        )
+        cal_res = self.ips_calibrator.calibrate_and_fuse(
+            query_signature=parsed.canonical_signature,
+            records_by_sku=self._records_by_sku,
+            bm25_hits=bm25_res.hits,
+            dense_hits=dense_res.hits,
+            ban_decisions=gate_batch.decisions,
+            policy_version=policy.version,
+            policy_hash=policy.policy_hash,
+            top_k=top_k,
+            policy_id=policy.policy_id,
+        )
+
+        audit_section: dict[str, Any] | None = None
+        if scope_decision.split_audit_manifest:
+            verified = self.audit.fetch_verified_lots(policy.policy_id, policy.version)
+            partition = self.requisition_svc.build_audit_partition(
+                ban_decisions=gate_batch.decisions,
+                progress=progress,
+                verified_lots=verified,
+            )
+            audit_section = partition.to_dict()
+
+        req_rec = self.audit.record_requisition_run(
+            requisition_id=req_id,
+            department=department,
+            purpose=scope_decision.purpose,
+            strategy=strategy_key,
+            ban_scope=scope_decision.ban_scope,
+            policy_id=policy.policy_id,
+            calibration=cal_res,
+            ban_decisions=gate_batch.decisions,
+            audit_section=audit_section,
+            audit_progress=progress.to_dict(),
+        )
+        return {
+            "requisition_id": req_id,
+            "purpose": scope_decision.purpose,
+            "strategy": strategy_key,
+            "ban_scope": scope_decision.ban_scope,
+            "scope_rationale": scope_decision.rationale,
+            "full_catalog_deferred": scope_decision.full_catalog_deferred,
+            "policy": {
+                "policy_id": policy.policy_id,
+                "version": policy.version,
+                "policy_hash": policy.policy_hash,
+            },
+            "eligible_procurement_list": list(req_rec.eligible_procurement_list),
+            "banned_lot_manifest": list(req_rec.banned_lot_manifest),
+            "audit": audit_section,
+            "audit_progress": progress.to_dict(),
+            "diagnostics": {
+                "bm25_cache_status": bm25_res.cache_status,
+                "ips_cache_status": cal_res.diagnostics.cache_status,
+                "gate_evaluated_lots": len(gate_records),
+                "gate_cache_hits": gate_batch.cache_hits,
+                "gate_cache_misses": gate_batch.cache_misses,
+                "overlap_conflicts": list(gate_batch.overlap_conflicts),
+                "audit_entry_id": req_rec.entry_id,
+            },
+        }
+
+    def audit_progress(self, strategy: str = "primary", policy_id: str | None = None) -> dict[str, Any]:
+        """Report regulator-audit verification progress for one strategy or policy."""
+        if policy_id is not None:
+            snap = self.policy_store.get_active_snapshot(policy_id)
+            if snap is None:
+                raise SutureRecallError(
+                    "STRATEGY_NOT_PUBLISHED",
+                    f"策略 {policy_id} 尚未发布",
+                    {"policy_id": policy_id},
+                )
+            policy = snap
+        else:
+            policy = self.resolve_strategy_policy(strategy)
+        return self._audit_progress_snapshot(policy).to_dict()
+
+    def record_audit_verification(
+        self,
+        lots: list[str] | tuple[str, ...],
+        verifier: str = "CSSD",
+        note: str = "",
+        strategy: str = "primary",
+        policy_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Register lot-level regulator-audit checkpoints under the active policy version."""
+        if not lots:
+            raise SutureRecallError("EMPTY_VERIFICATION_LOTS", "逐批核对登记至少需要一个批号", {})
+        if policy_id is not None:
+            snap = self.policy_store.get_active_snapshot(policy_id)
+            if snap is None:
+                raise SutureRecallError(
+                    "STRATEGY_NOT_PUBLISHED",
+                    f"策略 {policy_id} 尚未发布",
+                    {"policy_id": policy_id},
+                )
+            policy = snap
+        else:
+            policy = self.resolve_strategy_policy(strategy)
+        result = self.audit.record_audit_verification(
+            policy_id=policy.policy_id,
+            policy_version=policy.version,
+            policy_hash=policy.policy_hash,
+            lots=lots,
+            verifier=verifier,
+            note=note,
+        )
+        result["progress"] = self._audit_progress_snapshot(policy).to_dict()
+        return result
+
+    def reconcile_ledger(
+        self,
+        policy_id: str | None = None,
+        strategy: str = "primary",
+    ) -> dict[str, Any]:
+        """Reconcile the audit ledger to the actually-effective policy version （台账对账）."""
+        if policy_id is None:
+            key = (strategy or "primary").strip().lower()
+            policy_id = self._strategies.get(key, self._strategies["primary"])
+        active = self.policy_store.get_active_snapshot(policy_id)
+        history = self.policy_store.fetch_version_history(policy_id)
+        history_versions = {entry.version for entry in history}
+
+        propagations = [
+            e for e in self.audit.fetch_entries_by_kind("POLICY_CACHE_PROPAGATION")
+            if e["payload"].get("policy_id") == policy_id
+        ]
+        requisitions = [
+            e for e in self.audit.fetch_entries_by_kind("REQUISITION")
+            if e["payload"].get("policy_id") == policy_id
+        ]
+        rejections = [
+            e for e in self.audit.fetch_entries_by_kind("POLICY_SWITCH_REJECTED")
+            if e["payload"].get("policy_id") == policy_id
+        ]
+
+        discrepancies: list[str] = []
+        propagation_versions = sorted({e["policy_version"] for e in propagations})
+        if active is not None and propagation_versions:
+            latest_propagated = propagation_versions[-1]
+            if latest_propagated != active.version:
+                discrepancies.append(
+                    f"台账最新传播版次 v{latest_propagated} 与实际生效版次 v{active.version} 不一致"
+                )
+        if active is None:
+            discrepancies.append(f"策略 {policy_id} 无实际生效版本")
+        for entry in requisitions:
+            if entry["policy_version"] not in history_versions:
+                discrepancies.append(
+                    f"请领单 {entry['payload'].get('requisition_id')} 记录版次 "
+                    f"v{entry['policy_version']} 不在实际生效版次历史 {sorted(history_versions)}"
+                )
+        for entry in rejections:
+            retained = entry["payload"].get("actual_active_version")
+            if retained not in history_versions:
+                discrepancies.append(
+                    f"拒绝记录 {entry['entry_id']} 指向的保留版次 v{retained} 不在生效版次历史中"
+                )
+
+        return {
+            "policy_id": policy_id,
+            "actual_active_version": active.version if active is not None else None,
+            "actual_active_hash": active.policy_hash if active is not None else None,
+            "version_history": [entry.to_dict() for entry in history],
+            "ledger": {
+                "propagation_versions": propagation_versions,
+                "requisition_count": len(requisitions),
+                "requisition_versions": sorted({e["policy_version"] for e in requisitions}),
+                "rejected_attempts": [e["payload"] for e in rejections],
+            },
+            "consistent": not discrepancies,
+            "discrepancies": discrepancies,
+        }
 
     def evaluate_benchmark(self, top_k: int = 5) -> dict[str, Any]:
         """Run all clinical benchmark queries and return safe IR & ban leakage metrics."""

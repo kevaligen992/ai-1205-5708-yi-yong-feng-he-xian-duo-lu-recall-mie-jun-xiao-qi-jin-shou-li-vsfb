@@ -31,6 +31,33 @@ def build_parser() -> argparse.ArgumentParser:
     search_p.add_argument("--timestamp", default=None, help="UTC ISO-8601 check timestamp.")
     search_p.add_argument("--top-k", type=int, default=5, help="Maximum eligible recommendations.")
 
+    req_p = sub.add_parser("requisition", help="Requisition entry: purpose/strategy-driven dual manifests.")
+    req_p.add_argument("--query", required=True, help="Clinical suture specification query string.")
+    req_p.add_argument("--department", default="GENERAL_SURGERY", help="Hospital department code.")
+    req_p.add_argument(
+        "--purpose",
+        default="DEPARTMENT_RESTOCK",
+        choices=["SURGERY_PREP", "DEPARTMENT_RESTOCK", "REGULATOR_AUDIT"],
+        help="Requisition purpose driving the sterile ban scope.",
+    )
+    req_p.add_argument(
+        "--strategy",
+        default="primary",
+        choices=["primary", "auxiliary"],
+        help="Policy strategy channel used for this requisition.",
+    )
+    req_p.add_argument("--timestamp", default=None, help="UTC ISO-8601 check timestamp.")
+    req_p.add_argument("--top-k", type=int, default=5, help="Maximum eligible recommendations.")
+
+    ver_p = sub.add_parser("verify-lots", help="Register regulator-audit lot verification checkpoints.")
+    ver_p.add_argument("--lots", required=True, help="Comma-separated sterilization lot numbers.")
+    ver_p.add_argument("--strategy", default="primary", choices=["primary", "auxiliary"])
+    ver_p.add_argument("--verifier", default="CSSD", help="Verifier identity for the checkpoint.")
+    ver_p.add_argument("--note", default="", help="Optional checkpoint note.")
+
+    rec_p = sub.add_parser("reconcile", help="Reconcile audit ledger to actually-effective policy version.")
+    rec_p.add_argument("--strategy", default="primary", choices=["primary", "auxiliary"])
+
     eval_p = sub.add_parser("evaluate", help="Evaluate benchmark clinical queries.")
     eval_p.add_argument("--top-k", type=int, default=5, help="Cutoff k for NDCG@k and Recall@k.")
 
@@ -63,6 +90,25 @@ def main(argv: Sequence[str] | None = None) -> int:
                 check_timestamp=args.timestamp,
                 top_k=args.top_k,
             )
+        elif args.command == "requisition":
+            out = pipeline.requisition(
+                query_text=args.query,
+                department=args.department,
+                check_timestamp=args.timestamp,
+                top_k=args.top_k,
+                purpose=args.purpose,
+                strategy=args.strategy,
+            )
+        elif args.command == "verify-lots":
+            lots = [lot.strip() for lot in args.lots.split(",") if lot.strip()]
+            out = pipeline.record_audit_verification(
+                lots=lots,
+                verifier=args.verifier,
+                note=args.note,
+                strategy=args.strategy,
+            )
+        elif args.command == "reconcile":
+            out = pipeline.reconcile_ledger(strategy=args.strategy)
         elif args.command == "evaluate":
             out = pipeline.evaluate_benchmark(top_k=args.top_k)
         elif args.command == "publish-policy":

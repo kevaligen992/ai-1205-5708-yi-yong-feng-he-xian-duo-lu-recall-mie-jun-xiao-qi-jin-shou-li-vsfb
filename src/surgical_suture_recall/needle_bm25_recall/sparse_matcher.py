@@ -18,8 +18,17 @@ from surgical_suture_recall.suture_spec_lexer.contracts import (
 )
 
 
+def _is_newer_policy_binding(version: int, policy_hash: str, current: tuple[int, str] | None) -> bool:
+    """Return True when (version, hash) supersedes the tracked binding; never regresses."""
+    if current is None:
+        return True
+    if version != current[0]:
+        return version > current[0]
+    return policy_hash != current[1]
+
+
 class FieldBM25Index:
-    """Multi-field BM25+ inverted index with policy-bound cache invalidation."""
+    """Multi-field BM25+ inverted index with per-policy non-regressive cache invalidation."""
 
     def __init__(self, config: BM25Config | None = None) -> None:
         self._cfg = config or BM25Config()
@@ -29,9 +38,8 @@ class FieldBM25Index:
         self._avg_dl: dict[str, float] = {}
         self._doc_lens: dict[str, dict[str, int]] = {}
         self._index_digest: str = ""
-        self._active_policy_version: int = 0
-        self._active_policy_hash: str = ""
-        self._cache: OrderedDict[tuple[str, int, str, str, int], BM25RecallResult] = OrderedDict()
+        self._active_policies: dict[str, tuple[int, str]] = {}
+        self._cache: OrderedDict[tuple[str, str, int, str, str, int], BM25RecallResult] = OrderedDict()
         self._hits_count: int = 0
         self._misses_count: int = 0
         self._policy_invalidations: int = 0
@@ -47,6 +55,7 @@ class FieldBM25Index:
         record_fields: dict[str, dict[str, tuple[str, ...]]],
         policy_version: int,
         policy_hash: str,
+        policy_id: str = "",
     ) -> str:
         """Build inverted posting lists per field and bind initial policy version/hash."""
         self._records = {r.sku_id: r for r in records}
@@ -72,31 +81,41 @@ class FieldBM25Index:
         self._index_digest = compute_sha256_json(
             sorted((sku, sorted(f.items())) for sku, f in self._field_docs.items())
         )[:20]
-        self._active_policy_version = policy_version
-        self._active_policy_hash = policy_hash
+        self._active_policies = {policy_id: (policy_version, policy_hash)}
         self._cache.clear()
         return self._index_digest
 
-    def invalidate_for_policy(self, policy_version: int, policy_hash: str) -> int:
-        """Invalidate cached recall results when upstream policy version/hash advances."""
-        if policy_version == self._active_policy_version and policy_hash == self._active_policy_hash:
+    def invalidate_for_policy(self, policy_id: str, policy_version: int, policy_hash: str) -> int:
+        """Evict stale entries of one policy lineage; newer versions and other policies survive."""
+        current = self._active_policies.get(policy_id)
+        if current == (policy_version, policy_hash):
             return 0
-        evicted = len(self._cache)
-        self._cache.clear()
-        self._active_policy_version = policy_version
-        self._active_policy_hash = policy_hash
-        self._policy_invalidations += 1
-        return evicted
+        stale_keys = [
+            key
+            for key in self._cache
+            if key[1] == policy_id
+            and (key[2] < policy_version or (key[2] == policy_version and key[3] != policy_hash))
+        ]
+        for key in stale_keys:
+            del self._cache[key]
+        if _is_newer_policy_binding(policy_version, policy_hash, current):
+            self._active_policies[policy_id] = (policy_version, policy_hash)
+            self._policy_invalidations += 1
+        return len(stale_keys)
 
     def cache_stats(self) -> BM25CacheStats:
         """Return cache telemetry for diagnostics and tests."""
+        latest_version, latest_hash = (0, "")
+        if self._active_policies:
+            latest_version, latest_hash = max(self._active_policies.values())
         return BM25CacheStats(
-            active_policy_version=self._active_policy_version,
-            active_policy_hash=self._active_policy_hash,
+            active_policy_version=latest_version,
+            active_policy_hash=latest_hash,
             cached_entries=len(self._cache),
             hits=self._hits_count,
             misses=self._misses_count,
             policy_invalidations=self._policy_invalidations,
+            active_policies=dict(self._active_policies),
         )
 
     def search(
@@ -106,13 +125,19 @@ class FieldBM25Index:
         top_k: int,
         policy_version: int,
         policy_hash: str,
+        policy_id: str = "",
     ) -> BM25RecallResult:
         """Score catalog SKUs with field-weighted BM25+ using policy-hash-verified cache."""
-        if policy_version != self._active_policy_version or policy_hash != self._active_policy_hash:
-            self.invalidate_for_policy(policy_version, policy_hash)
+        # Non-regressive read path: a newer (policy_id, version, hash) advances the pointer
+        # and evicts that lineage's stale entries; an older in-flight version never evicts
+        # newer cached results, it simply computes under its own cache key.
+        current = self._active_policies.get(policy_id)
+        if _is_newer_policy_binding(policy_version, policy_hash, current):
+            self.invalidate_for_policy(policy_id, policy_version, policy_hash)
 
         cache_key = (
             self._index_digest,
+            policy_id,
             policy_version,
             policy_hash,
             parsed_query.canonical_signature,

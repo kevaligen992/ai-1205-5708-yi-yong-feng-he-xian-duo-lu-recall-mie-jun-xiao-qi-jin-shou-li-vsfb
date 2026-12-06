@@ -238,3 +238,82 @@ class RecallAuditLedger:
             }
             for r in rows
         ]
+
+    def fetch_entries_by_kind(self, event_kind: str, limit: int = 500) -> list[dict[str, Any]]:
+        """Retrieve audit ledger entries of one event kind ordered newest-first."""
+        with self._db.connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT entry_id, event_kind, policy_version, policy_hash, payload_json, created_at
+                FROM audit_ledger
+                WHERE event_kind = ?
+                ORDER BY rowid DESC
+                LIMIT ?
+                """,
+                (event_kind, max(1, int(limit))),
+            ).fetchall()
+        return [
+            {
+                "entry_id": r["entry_id"],
+                "event_kind": r["event_kind"],
+                "policy_version": int(r["policy_version"]),
+                "policy_hash": r["policy_hash"],
+                "payload": json.loads(r["payload_json"]),
+                "created_at": r["created_at"],
+            }
+            for r in rows
+        ]
+
+    def insert_verification_lots(
+        self,
+        policy_id: str,
+        policy_version: int,
+        lots: list[str] | tuple[str, ...],
+        verifier: str,
+        note: str = "",
+    ) -> tuple[int, int]:
+        """Idempotently register lot-level audit checkpoints; return (newly_added, total)."""
+        now_iso = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+        newly_added = 0
+        with self._db.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                for lot_no in sorted({str(lot) for lot in lots}):
+                    cursor = conn.execute(
+                        """
+                        INSERT OR IGNORE INTO audit_verification (
+                            policy_id, policy_version, lot_no, verifier, note, verified_at
+                        ) VALUES (?, ?, ?, ?, ?, ?)
+                        """,
+                        (policy_id, policy_version, lot_no, verifier, note, now_iso),
+                    )
+                    newly_added += cursor.rowcount
+                row = conn.execute(
+                    """
+                    SELECT COUNT(DISTINCT lot_no) AS verified_count
+                    FROM audit_verification
+                    WHERE policy_id = ? AND policy_version = ?
+                    """,
+                    (policy_id, policy_version),
+                ).fetchone()
+                total = int(row["verified_count"]) if row is not None else 0
+                conn.execute("COMMIT")
+            except Exception:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+                raise
+        return newly_added, total
+
+    def fetch_verified_lots(self, policy_id: str, policy_version: int) -> tuple[str, ...]:
+        """Return sorted lot numbers verified under one policy version."""
+        with self._db.connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT DISTINCT lot_no
+                FROM audit_verification
+                WHERE policy_id = ? AND policy_version = ?
+                ORDER BY lot_no ASC
+                """,
+                (policy_id, policy_version),
+            ).fetchall()
+        return tuple(str(r["lot_no"]) for r in rows)

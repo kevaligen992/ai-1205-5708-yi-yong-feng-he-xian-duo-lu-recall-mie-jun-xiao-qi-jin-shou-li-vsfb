@@ -77,15 +77,23 @@ def compute_ips_propensity(exposure_rank: int, cfg: IPSConfig) -> tuple[float, f
     return propensity, ips_weight
 
 
+def _is_newer_policy_binding(version: int, policy_hash: str, current: tuple[int, str] | None) -> bool:
+    """Return True when (version, hash) supersedes the tracked binding; never regresses."""
+    if current is None:
+        return True
+    if version != current[0]:
+        return version > current[0]
+    return policy_hash != current[1]
+
+
 class SutureIPSFusionEngine:
     """Fuses BM25+ sparse and dense tissue scores with IPS debiasing and policy-hash cache."""
 
     def __init__(self, config: IPSConfig | None = None, cache_capacity: int = 128) -> None:
         self._cfg = config or IPSConfig()
         self._cache_capacity = cache_capacity
-        self._active_policy_version: int = 0
-        self._active_policy_hash: str = ""
-        self._cache: OrderedDict[tuple[int, str, str, int], CalibrationResult] = OrderedDict()
+        self._active_policies: dict[str, tuple[int, str]] = {}
+        self._cache: OrderedDict[tuple[str, int, str, str, int], CalibrationResult] = OrderedDict()
         self._policy_invalidations: int = 0
 
     @property
@@ -98,16 +106,23 @@ class SutureIPSFusionEngine:
         """Return current number of cached calibration outputs."""
         return len(self._cache)
 
-    def invalidate_for_policy(self, policy_version: int, policy_hash: str) -> int:
-        """Clear calibration cache when upstream EtO policy advances."""
-        if policy_version == self._active_policy_version and policy_hash == self._active_policy_hash:
+    def invalidate_for_policy(self, policy_id: str, policy_version: int, policy_hash: str) -> int:
+        """Evict stale calibrations of one policy lineage; newer and other-policy entries survive."""
+        current = self._active_policies.get(policy_id)
+        if current == (policy_version, policy_hash):
             return 0
-        evicted = len(self._cache)
-        self._cache.clear()
-        self._active_policy_version = policy_version
-        self._active_policy_hash = policy_hash
-        self._policy_invalidations += 1
-        return evicted
+        stale_keys = [
+            key
+            for key in self._cache
+            if key[0] == policy_id
+            and (key[1] < policy_version or (key[1] == policy_version and key[2] != policy_hash))
+        ]
+        for key in stale_keys:
+            del self._cache[key]
+        if _is_newer_policy_binding(policy_version, policy_hash, current):
+            self._active_policies[policy_id] = (policy_version, policy_hash)
+            self._policy_invalidations += 1
+        return len(stale_keys)
 
     def fuse_and_calibrate(
         self,
@@ -119,10 +134,14 @@ class SutureIPSFusionEngine:
         policy_version: int,
         policy_hash: str,
         top_k: int,
+        policy_id: str = "",
     ) -> CalibrationResult:
         """Fuse sparse+dense channels, apply IPS debiasing, exclude banned lots, calibrate."""
-        if policy_version != self._active_policy_version or policy_hash != self._active_policy_hash:
-            self.invalidate_for_policy(policy_version, policy_hash)
+        # Non-regressive read path: an old-version requisition completing late never
+        # evicts newer-version calibration results.
+        current = self._active_policies.get(policy_id)
+        if _is_newer_policy_binding(policy_version, policy_hash, current):
+            self.invalidate_for_policy(policy_id, policy_version, policy_hash)
 
         req_digest = compute_sha256_json(
             {
@@ -132,7 +151,7 @@ class SutureIPSFusionEngine:
                 "g": sorted((k, v.is_banned, v.primary_reason_code) for k, v in ban_decisions.items()),
             }
         )[:20]
-        cache_key = (policy_version, policy_hash, req_digest, top_k)
+        cache_key = (policy_id, policy_version, policy_hash, req_digest, top_k)
         cached = self._cache.get(cache_key)
         if cached is not None:
             self._cache.move_to_end(cache_key)
@@ -309,7 +328,7 @@ class SutureIPSFusionEngine:
         self._store_cache(cache_key, result)
         return result
 
-    def _store_cache(self, key: tuple[int, str, str, int], value: CalibrationResult) -> None:
+    def _store_cache(self, key: tuple[str, int, str, str, int], value: CalibrationResult) -> None:
         self._cache[key] = value
         while len(self._cache) > self._cache_capacity:
             self._cache.popitem(last=False)

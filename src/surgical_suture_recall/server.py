@@ -32,6 +32,10 @@ class SutureAPIApp:
         {"method": "POST", "path": "/api/v1/suture/audit/evaluate", "module": "M7 suture_recall_audit", "desc": "Run safe NDCG/Recall@k benchmark"},
         {"method": "GET", "path": "/api/v1/suture/audit/ledger", "module": "M7 suture_recall_audit", "desc": "Query SQLite WAL audit ledger"},
         {"method": "POST", "path": "/api/v1/suture/recommend", "module": "pipeline", "desc": "End-to-end eligible & banned lists"},
+        {"method": "POST", "path": "/api/v1/suture/requisition", "module": "pipeline+M8 suture_requisition", "desc": "Requisition entry: purpose/progress-driven dual manifests"},
+        {"method": "GET", "path": "/api/v1/suture/audit/progress", "module": "M7+M8", "desc": "Regulator-audit lot verification progress"},
+        {"method": "POST", "path": "/api/v1/suture/audit/verify", "module": "M7 suture_recall_audit", "desc": "Register lot-level audit checkpoints"},
+        {"method": "GET", "path": "/api/v1/suture/audit/reconcile", "module": "M6+M7", "desc": "Reconcile ledger to actually-effective policy version"},
     )
 
     def __init__(self, pipeline: SutureProcurementPipeline | None = None) -> None:
@@ -87,6 +91,7 @@ class SutureAPIApp:
                     top_k=int(body.get("top_k", 10)),
                     policy_version=snap.version,
                     policy_hash=snap.policy_hash,
+                    policy_id=snap.policy_id,
                 )
                 return HTTPStatus.OK, asdict(res)
             if verb == "POST" and path == "/api/v1/suture/recall/tissue":
@@ -119,7 +124,8 @@ class SutureAPIApp:
                 q_fields = self.pipeline.lexer.extract_query_fields(parsed)
                 snap = self.pipeline.active_policy
                 bm25_res = self.pipeline.bm25.recall(
-                    parsed, q_fields, top_k=16, policy_version=snap.version, policy_hash=snap.policy_hash
+                    parsed, q_fields, top_k=16, policy_version=snap.version,
+                    policy_hash=snap.policy_hash, policy_id=snap.policy_id,
                 )
                 dense_res = self.pipeline.tissue_vec.recall(parsed, top_k=16)
                 gate = self.pipeline.sterile_gate.evaluate_candidates(
@@ -137,6 +143,7 @@ class SutureAPIApp:
                     policy_version=snap.version,
                     policy_hash=snap.policy_hash,
                     top_k=int(body.get("top_k", 5)),
+                    policy_id=snap.policy_id,
                 )
                 return HTTPStatus.OK, asdict(cal)
             if verb == "GET" and path == "/api/v1/suture/policy":
@@ -176,6 +183,35 @@ class SutureAPIApp:
                     query_id=str(body.get("query_id", "API-REQ")),
                 )
                 return HTTPStatus.OK, res
+            if verb == "POST" and path == "/api/v1/suture/requisition":
+                res = self.pipeline.requisition(
+                    query_text=str(body.get("query", "")),
+                    department=str(body.get("department", "GENERAL_SURGERY")),
+                    check_timestamp=body.get("check_timestamp"),
+                    top_k=int(body.get("top_k", 5)),
+                    requisition_id=body.get("requisition_id"),
+                    purpose=str(body.get("purpose", "DEPARTMENT_RESTOCK")),
+                    strategy=str(body.get("strategy", "primary")),
+                )
+                return HTTPStatus.OK, res
+            if verb == "GET" and path == "/api/v1/suture/audit/progress":
+                return HTTPStatus.OK, self.pipeline.audit_progress(
+                    strategy=qparams.get("strategy", ["primary"])[0],
+                    policy_id=qparams.get("policy_id", [None])[0],
+                )
+            if verb == "POST" and path == "/api/v1/suture/audit/verify":
+                return HTTPStatus.OK, self.pipeline.record_audit_verification(
+                    lots=[str(lot) for lot in body.get("lots", [])],
+                    verifier=str(body.get("verifier", "CSSD")),
+                    note=str(body.get("note", "")),
+                    strategy=str(body.get("strategy", "primary")),
+                    policy_id=body.get("policy_id"),
+                )
+            if verb == "GET" and path == "/api/v1/suture/audit/reconcile":
+                return HTTPStatus.OK, self.pipeline.reconcile_ledger(
+                    policy_id=qparams.get("policy_id", [None])[0],
+                    strategy=qparams.get("strategy", ["primary"])[0],
+                )
             return HTTPStatus.NOT_FOUND, {"error": "NOT_FOUND", "message": f"Unknown route {verb} {path}"}
         except StaleVersionError as exc:
             return HTTPStatus.CONFLICT, {"error": exc.code, "message": exc.message, "details": exc.details}

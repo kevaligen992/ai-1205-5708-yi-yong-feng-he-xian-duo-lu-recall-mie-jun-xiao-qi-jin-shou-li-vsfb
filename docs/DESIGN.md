@@ -21,6 +21,7 @@
 | 位置纠偏融合校准 | 执行 Z-Score+RRF 融合、IPS 位置纠偏、禁售剥离与稳定概率校准 | `POST /api/v1/suture/rank/calibrate` | `src/surgical_suture_recall/suture_ips_calibrator/ips_fusion.py` `src/surgical_suture_recall/suture_ips_calibrator/contracts.py` `src/surgical_suture_recall/suture_ips_calibrator/service.py` | `tests/test_suture_ips_calibrator.py` |
 | 灭菌策略版本存储 | 乐观锁提交 EtO 策略新版本并向 M4/M5/M2 广播缓存失效 | `POST /api/v1/suture/policy/publish` | `src/surgical_suture_recall/sterile_policy_store/sterile_wal.py` `src/surgical_suture_recall/sterile_policy_store/contracts.py` `src/surgical_suture_recall/sterile_policy_store/service.py` | `tests/test_sterile_policy_store.py` |
 | 召回评估与审计账本 | 安全计算 NDCG/Recall@k 并落盘可采单与禁售单审计台账 | `POST /api/v1/suture/audit/evaluate` | `src/surgical_suture_recall/suture_recall_audit/recall_ledger.py` `src/surgical_suture_recall/suture_recall_audit/contracts.py` `src/surgical_suture_recall/suture_recall_audit/service.py` | `tests/test_suture_recall_audit.py` |
+| 请领禁售范围裁决 | 按请领用途与药监备查进度裁决闸门扫描范围并拆分召回/规则封禁批号 | `POST /api/v1/suture/requisition` | `src/surgical_suture_recall/suture_requisition/scope_resolver.py` `src/surgical_suture_recall/suture_requisition/contracts.py` `src/surgical_suture_recall/suture_requisition/service.py` | `tests/test_suture_requisition.py` |
 
 ## 3. 边界条件与可靠性设计
 
@@ -36,12 +37,19 @@
 | 空集与零正样本安全评测 (全部匹配批次被禁售或无库存规格导致 `relevant_skus` 为空集) | 计算 `NDCG/Recall` 时 `0/0` 除零崩溃或误报虚高指标 | 显式标注 `EMPTY_RELEVANT_SET` 并分别汇总有效查询与空集查询 | `src/surgical_suture_recall/suture_recall_audit/recall_ledger.py:27` | `tests/test_suture_recall_audit.py::TestSutureRecallAudit::test_empty_relevant_set_safe_ndcg_recall` |
 | 多路异构分数融合与位置纠偏 | BM25 与致密向量量纲悬殊且首屏高频批号垄断目录曝光；直觉处理易导致：原始分直接相加致某路失真，目录尾部高质缝线长期被埋没 | Welford Z-Score + RRF 尺度不变融合结合 IPS/SNIPS 曝光纠偏 | `src/surgical_suture_recall/suture_ips_calibrator/ips_fusion.py:112` | `tests/test_suture_ips_calibrator.py::TestSutureIPSCalibrator::test_scale_invariance_and_ips_tail_recall` |
 | 版本与参数变更缓存自动失效 | 上游 EtO 召回策略发布新版本后下游仍复用旧缓存命中结果；直觉处理易导致：静默返回旧版缓存中的已召回批号导致医疗安全隐患 | 以 `(policy_version, policy_hash)` 作缓存键并在发布时主动清空下游缓存 | `src/surgical_suture_recall/needle_bm25_recall/sparse_matcher.py:80` | `tests/test_needle_bm25_recall.py::TestNeedleBM25Recall::test_policy_hash_cache_invalidation` |
+| 多策略并行请领的缓存隔离 | 主/辅策略同时用于请领，辅助策略发布后主策略已算好的推荐结果仍需复用；直觉处理易导致：任一策略发版即清空全部缓存，主策略请领被迫全量重算 | 缓存键与失效广播按 `policy_id` 分域，仅淘汰同策略族内更旧版本条目 | `src/surgical_suture_recall/needle_bm25_recall/sparse_matcher.py:88` | `tests/test_suture_requisition.py::TestSutureRequisition::test_auxiliary_publish_keeps_primary_results_reusable` |
+| 并发切版旧单迟到完成 | 并发切版时旧请领单携带旧版快照迟到完成；直觉处理易导致：读路径版本不一致即整表清缓存，使新版结果失效 | 读路径非回退推进：旧版本只在自有缓存键下计算，绝不清空更新版本结果 | `src/surgical_suture_recall/eto_sterile_ban_gate/sterile_guard.py:162` | `tests/test_suture_requisition.py::TestSutureRequisition::test_stale_requisition_completion_does_not_invalidate_new_version` |
+| 策略切换失败版次对账 | 切换失败（陈旧 `expected_version` 或非法区间）后必须保留上一版且台账能对账到实际生效版次；直觉处理易导致：失败尝试无痕，台账版次与实际生效版次脱节 | 拒单写入 `POLICY_SWITCH_REJECTED`（记到实际生效版次）+ `policy_version_history` 实际生效版次历史 + `GET /api/v1/suture/audit/reconcile` 对账 | `src/surgical_suture_recall/sterile_policy_store/service.py:41` | `tests/test_suture_requisition.py::TestSutureRequisition::test_failed_switch_retains_previous_version_and_ledger_reconciles` |
+| 请领用途驱动的禁售范围 | 手术备线等不起全院目录逐批核对，药监备查又必须查到未被本次召回却受同版灭菌规则封禁的批号；直觉处理易导致：全场景一刀切全目录核验，备线被拖慢或备查漏批号 | 按请领用途与备查进度裁决禁售范围：备线只核召回候选、备查全目录并拆分本次召回与同版规则封禁，已核实禁售范围随逐批核对进度扩张 | `src/surgical_suture_recall/suture_requisition/scope_resolver.py:46` | `tests/test_suture_requisition.py::TestSutureRequisition::test_audit_progress_gates_certified_scope` |
 
 ## 4. 核心不变式与一致性约束
 
 - 数值精度不变量：`LogSumExp` 与 Softmax 在 `±500` 极端输入下相对 80 位 `decimal.Decimal` 参考基线最大绝对误差 `< 1e-6`。
 - 尺度不变性与禁售零泄露不变量：任意正倍数缩放 BM25 原始分后最终融合排序完全一致；所有被 EtO 闸门判禁的 SKU 绝不进入 `eligible_procurement_list`（`max_ban_leakage_rate == 0.0`）。
 - 跨模块传播不变量：`sterile_policy_store` 发布新策略版本后，同步使 `eto_sterile_ban_gate`、`suture_ips_calibrator`、`needle_bm25_recall` 缓存失效并写入 `suture_recall_audit` 台账。
+- 策略分域缓存不变量：缓存键与失效广播以 `(policy_id, policy_version, policy_hash)` 为域；任一策略发版只淘汰同策略族内更旧版本条目，其他策略与更新版本的缓存结果保持可复用。
+- 请领禁售范围不变量：禁售范围由请领用途与药监备查进度共同决定；`SURGERY_PREP` 只核召回候选并显式标注 `full_catalog_deferred`，`REGULATOR_AUDIT` 全目录核验并将禁售单拆分为本次召回（`BI_FAILURE_RECALL`）与同版规则封禁两类，已核实禁售范围随逐批核对进度单调扩张。
+- 版次对账不变量：策略切换失败不改动实际生效版本；台账中传播、请领与拒单记录的版次均可对账到 `policy_version_history` 中实际生效的版次。
 
 ## 5. 运行边界与非目标范围
 

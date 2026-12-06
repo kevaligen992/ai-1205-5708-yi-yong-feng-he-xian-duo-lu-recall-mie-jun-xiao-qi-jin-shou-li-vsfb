@@ -133,11 +133,30 @@ class PolicyPublishResult:
     snapshot_file: str | None = None
 
 
+@dataclass(frozen=True)
+class PolicyVersionHistoryEntry:
+    """Append-only record of one actually-committed policy version for ledger reconciliation."""
+
+    policy_id: str
+    version: int
+    policy_hash: str
+    committed_at: str
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize history entry to a JSON-compatible dictionary."""
+        return {
+            "policy_id": self.policy_id,
+            "version": self.version,
+            "policy_hash": self.policy_hash,
+            "committed_at": self.committed_at,
+        }
+
+
 class CacheInvalidatable(Protocol):
     """Protocol implemented by downstream cached modules for policy-change invalidation."""
 
-    def invalidate_for_policy(self, policy_version: int, policy_hash: str) -> int:
-        """Purge stale cache entries and return count of invalidated items."""
+    def invalidate_for_policy(self, policy_id: str, policy_version: int, policy_hash: str) -> int:
+        """Purge stale cache entries of one policy lineage and return count of invalidated items."""
 
 
 class AuditSinkProtocol(Protocol):
@@ -152,3 +171,14 @@ class AuditSinkProtocol(Protocol):
         overlap_count: int,
     ) -> str:
         """Persist a policy propagation audit entry and return its entry ID."""
+
+    def record_policy_switch_rejected(
+        self,
+        policy_id: str,
+        expected_version: int,
+        actual_active_version: int,
+        actual_active_hash: str,
+        error_code: str,
+        error_message: str,
+    ) -> str:
+        """Persist a rejected strategy-switch attempt reconciled to the actually-effective version."""

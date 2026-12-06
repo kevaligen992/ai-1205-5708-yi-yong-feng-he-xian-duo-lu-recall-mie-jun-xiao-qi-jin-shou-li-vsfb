@@ -5,6 +5,7 @@ from surgical_suture_recall.suture_recall_audit.contracts import (
     ProcurementAuditRecord,
     QueryEvalCase,
     QueryEvalMetrics,
+    RequisitionAuditRecord,
 )
 from surgical_suture_recall.suture_recall_audit.service import SutureRecallAuditService
 
@@ -13,5 +14,6 @@ __all__ = [
     "ProcurementAuditRecord",
     "QueryEvalCase",
     "QueryEvalMetrics",
+    "RequisitionAuditRecord",
     "SutureRecallAuditService",
 ]

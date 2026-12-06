@@ -114,25 +114,40 @@ def _rule_matches_record(
     return True
 
 
+def _is_newer_policy_binding(version: int, policy_hash: str, current: tuple[int, str] | None) -> bool:
+    """Return True when (version, hash) supersedes the tracked binding; never regresses."""
+    if current is None:
+        return True
+    if version != current[0]:
+        return version > current[0]
+    return policy_hash != current[1]
+
+
 class EtOSterileGuard:
     """Deterministic sterile ban gate with priority resolution and policy-bound cache."""
 
     def __init__(self) -> None:
-        self._active_version: int = 0
-        self._active_hash: str = ""
-        self._decision_cache: dict[tuple[int, str, str, str, str, str], BanDecision] = {}
+        self._active_policies: dict[str, tuple[int, str]] = {}
+        self._decision_cache: dict[tuple[str, int, str, str, str, str, str], BanDecision] = {}
         self._policy_invalidations: int = 0
 
-    def invalidate_for_policy(self, policy_version: int, policy_hash: str) -> int:
-        """Purge cached lot gate verdicts when EtO sterilization policy changes."""
-        if policy_version == self._active_version and policy_hash == self._active_hash:
+    def invalidate_for_policy(self, policy_id: str, policy_version: int, policy_hash: str) -> int:
+        """Evict stale verdicts of one policy lineage; newer versions and other policies survive."""
+        current = self._active_policies.get(policy_id)
+        if current == (policy_version, policy_hash):
             return 0
-        evicted = len(self._decision_cache)
-        self._decision_cache.clear()
-        self._active_version = policy_version
-        self._active_hash = policy_hash
-        self._policy_invalidations += 1
-        return evicted
+        stale_keys = [
+            key
+            for key in self._decision_cache
+            if key[0] == policy_id
+            and (key[1] < policy_version or (key[1] == policy_version and key[2] != policy_hash))
+        ]
+        for key in stale_keys:
+            del self._decision_cache[key]
+        if _is_newer_policy_binding(policy_version, policy_hash, current):
+            self._active_policies[policy_id] = (policy_version, policy_hash)
+            self._policy_invalidations += 1
+        return len(stale_keys)
 
     @property
     def policy_invalidations(self) -> int:
@@ -152,11 +167,15 @@ class EtOSterileGuard:
         department: str,
     ) -> tuple[BanDecision, bool]:
         """Evaluate a single suture SKU against lot metrics, interval, and policy rules."""
-        if policy.version != self._active_version or policy.policy_hash != self._active_hash:
-            self.invalidate_for_policy(policy.version, policy.policy_hash)
+        # Non-regressive read path: an in-flight old-version requisition completing under
+        # its own snapshot never evicts newer-version cached verdicts.
+        current = self._active_policies.get(policy.policy_id)
+        if _is_newer_policy_binding(policy.version, policy.policy_hash, current):
+            self.invalidate_for_policy(policy.policy_id, policy.version, policy.policy_hash)
 
         dept_norm = (department or "GENERAL_SURGERY").upper()
         cache_key = (
+            policy.policy_id,
             policy.version,
             policy.policy_hash,
             record.sku_id,

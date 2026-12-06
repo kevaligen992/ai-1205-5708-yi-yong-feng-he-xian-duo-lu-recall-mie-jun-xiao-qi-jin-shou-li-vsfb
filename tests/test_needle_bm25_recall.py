@@ -64,7 +64,7 @@ class TestNeedleBM25Recall(unittest.TestCase):
         parsed = self.lexer.parse_query("0号 PDS 36mm")
         q_fields = self.lexer.extract_query_fields(parsed)
         _ = self.service.recall(parsed, q_fields, top_k=4, policy_version=1, policy_hash="hash-v1")
-        evicted = self.service.invalidate_for_policy(policy_version=2, policy_hash="hash-v2-new")
+        evicted = self.service.invalidate_for_policy(policy_id="", policy_version=2, policy_hash="hash-v2-new")
         self.assertEqual(evicted, 1)
         self.assertEqual(self.service.cache_stats().cached_entries, 0)
 

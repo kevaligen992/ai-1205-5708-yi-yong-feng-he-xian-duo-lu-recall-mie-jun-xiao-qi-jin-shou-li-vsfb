@@ -223,5 +223,24 @@ class SterileSQLiteStore:
                     payload_json TEXT NOT NULL,
                     created_at TEXT NOT NULL
                 );
+
+                CREATE TABLE IF NOT EXISTS policy_version_history (
+                    policy_id TEXT NOT NULL,
+                    version INTEGER NOT NULL,
+                    policy_hash TEXT NOT NULL,
+                    committed_at TEXT NOT NULL,
+                    PRIMARY KEY (policy_id, version)
+                );
+
+                CREATE TABLE IF NOT EXISTS audit_verification (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    policy_id TEXT NOT NULL,
+                    policy_version INTEGER NOT NULL,
+                    lot_no TEXT NOT NULL,
+                    verifier TEXT NOT NULL,
+                    note TEXT NOT NULL DEFAULT '',
+                    verified_at TEXT NOT NULL,
+                    UNIQUE (policy_id, policy_version, lot_no)
+                );
                 """
             )

@@ -48,9 +48,9 @@ class EtOSterileBanService:
         )
         return decision
 
-    def invalidate_for_policy(self, policy_version: int, policy_hash: str) -> int:
+    def invalidate_for_policy(self, policy_id: str, policy_version: int, policy_hash: str) -> int:
         """Invalidate cached sterile gate decisions on policy version publish."""
-        return self._guard.invalidate_for_policy(policy_version, policy_hash)
+        return self._guard.invalidate_for_policy(policy_id, policy_version, policy_hash)
 
     @property
     def policy_invalidations(self) -> int:

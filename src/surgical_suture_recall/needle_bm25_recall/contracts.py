@@ -57,3 +57,4 @@ class BM25CacheStats:
     hits: int
     misses: int
     policy_invalidations: int
+    active_policies: dict[str, tuple[int, str]] = field(default_factory=dict)

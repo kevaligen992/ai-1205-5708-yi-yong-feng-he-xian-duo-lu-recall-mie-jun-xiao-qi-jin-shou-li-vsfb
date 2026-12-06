@@ -6,6 +6,7 @@ from surgical_suture_recall.sterile_policy_store.contracts import (
     EtORecallRule,
     PolicyPublishRequest,
     PolicyPublishResult,
+    PolicyVersionHistoryEntry,
     SterilePolicySnapshot,
     WindowOverlapWarning,
 )
@@ -17,6 +18,7 @@ __all__ = [
     "EtORecallRule",
     "PolicyPublishRequest",
     "PolicyPublishResult",
+    "PolicyVersionHistoryEntry",
     "SterilePolicyService",
     "SterilePolicySnapshot",
     "WindowOverlapWarning",

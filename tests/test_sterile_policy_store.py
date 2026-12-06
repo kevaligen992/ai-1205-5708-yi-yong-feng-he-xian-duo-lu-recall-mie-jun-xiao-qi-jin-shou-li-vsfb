@@ -16,16 +16,17 @@ from surgical_suture_recall.sterile_policy_store import (
 
 class _DummyCacheTarget:
     def __init__(self) -> None:
-        self.calls: list[tuple[int, str]] = []
+        self.calls: list[tuple[str, int, str]] = []
 
-    def invalidate_for_policy(self, policy_version: int, policy_hash: str) -> int:
-        self.calls.append((policy_version, policy_hash))
+    def invalidate_for_policy(self, policy_id: str, policy_version: int, policy_hash: str) -> int:
+        self.calls.append((policy_id, policy_version, policy_hash))
         return 3
 
 
 class _DummyAuditSink:
     def __init__(self) -> None:
         self.records: list[tuple[str, int, str, dict[str, int], int]] = []
+        self.rejections: list[tuple[str, int, int, str, str, str]] = []
 
     def record_policy_propagation(
         self,
@@ -37,6 +38,20 @@ class _DummyAuditSink:
     ) -> str:
         self.records.append((policy_id, policy_version, policy_hash, invalidated_modules, overlap_count))
         return "AUD-DUMMY-1"
+
+    def record_policy_switch_rejected(
+        self,
+        policy_id: str,
+        expected_version: int,
+        actual_active_version: int,
+        actual_active_hash: str,
+        error_code: str,
+        error_message: str,
+    ) -> str:
+        self.rejections.append(
+            (policy_id, expected_version, actual_active_version, actual_active_hash, error_code, error_message)
+        )
+        return "AUD-DUMMY-REJ-1"
 
 
 class TestSterilePolicyStore(unittest.TestCase):

@@ -1,4 +1,8 @@
 {
+  "strategies": {
+    "primary": "CSSD-ETO-POLICY-2026",
+    "auxiliary": "CSSD-ETO-POLICY-AUX-2026"
+  },
   "bm25": {
     "k1": 1.5,
     "b": 0.72,

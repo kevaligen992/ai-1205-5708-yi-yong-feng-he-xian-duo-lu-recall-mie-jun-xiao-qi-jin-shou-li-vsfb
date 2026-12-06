@@ -8,6 +8,8 @@ suture_spec_lexer ──▶ needle_bm25_recall ──┐
         └──────────▶ tissue_vector_recall ─┤                                      ▲
                                            │                                      │
 sterile_policy_store ──▶ eto_sterile_ban_gate ────────────────────────────────────┘
+                                 │
+                                 └──────────▶ suture_requisition（请领禁售范围裁决，pipeline 编排）
 ```
 
 - 兄弟子包之间仅通过 `__init__.py`、`contracts.py`、`service.py` 交互。
@@ -63,3 +65,14 @@ $$
 - **窗口重叠检测**：相同 `(lot_no, material_family, department)` 作用域内若存在 $\max(s_1, s_2) < \min(e_1, e_2)$，发出 `WindowOverlapWarning`。
 - **SQLite WAL 乐观锁**：`policy_versions` 更新校验 `expected_version == actual_version`，陈旧版本拒绝写入并抛出 `STALE_POLICY_VERSION`（HTTP 409）。
 - **空正样本评测安全语义**：`relevant_skus` 为空时直接返回 `status_code = EMPTY_RELEVANT_SET`、`ndcg_at_k = 0.0`、`recall_at_k = 0.0`，并在批次汇总中独立统计 `valid_query_count` 与 `empty_relevant_count`。
+
+## 5. 请领用途 × 备查进度的禁售范围裁决
+
+- **策略通道**：`configs/sterile_policy.json` 的 `strategies` 节将 `primary`/`auxiliary` 通道映射到独立 `policy_id`；两个策略可同时用于请领，缓存按 `(policy_id, policy_version, policy_hash)` 分域，辅助策略发布不淘汰主策略已算好的结果。
+- **禁售范围矩阵**：
+  - `SURGERY_PREP`（手术备线）→ `CANDIDATE_ONLY`：只对双路召回候选执行灭菌闸门，`full_catalog_deferred = true`，不等全院目录逐批核对。
+  - `DEPARTMENT_RESTOCK`（常规请领）→ `FULL_CATALOG`：全目录闸门核验，同版规则封禁即时生效。
+  - `REGULATOR_AUDIT`（药监备查）→ `FULL_CATALOG_AUDIT`：全目录核验并将禁售单拆分为 `recalled_lots`（本次召回，命中 `BI_FAILURE_RECALL`）与 `rule_banned_not_recalled_lots`（未被本次召回但受同版灭菌规则封禁）。
+- **备查进度**：`audit_verification` 台账表按 `(policy_id, policy_version, lot_no)` 幂等登记逐批核对；进度状态 `PENDING`/`IN_PROGRESS`/`COMPLETED` 由已核对批号占目录批号比例决定。药监备查的已核实禁售范围 = 本次召回（即时生效）∪ 已核对的同版规则封禁批号，随进度单调扩张。
+- **非回退缓存失效**：读路径仅在 `(version, hash)` 严格更新时推进指针并淘汰同族旧条目；旧版请领单迟到完成只在自有缓存键下计算，更新版本的结果不失效。
+- **失败切版对账**：乐观锁拒绝的切换写入 `POLICY_SWITCH_REJECTED`（`policy_version` 记为实际生效版次），`policy_version_history` 记录每个实际提交的版次；`GET /api/v1/suture/audit/reconcile` 校验台账传播版次、请领版次与实际生效版次一致。

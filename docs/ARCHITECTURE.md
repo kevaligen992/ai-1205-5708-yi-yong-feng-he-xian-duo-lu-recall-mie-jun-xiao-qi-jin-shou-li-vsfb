@@ -15,6 +15,7 @@
 | `位置纠偏融合校准` | 执行 Z-Score+RRF 融合、IPS 位置纠偏、禁售剥离与稳定概率校准 | `src/surgical_suture_recall/suture_ips_calibrator/ips_fusion.py` `src/surgical_suture_recall/suture_ips_calibrator/contracts.py` `src/surgical_suture_recall/suture_ips_calibrator/service.py` | `tests/test_suture_ips_calibrator.py` |
 | `灭菌策略版本存储` | 乐观锁提交 EtO 策略新版本并向 M4/M5/M2 广播缓存失效 | `src/surgical_suture_recall/sterile_policy_store/sterile_wal.py` `src/surgical_suture_recall/sterile_policy_store/contracts.py` `src/surgical_suture_recall/sterile_policy_store/service.py` | `tests/test_sterile_policy_store.py` |
 | `召回评估与审计账本` | 安全计算 NDCG/Recall@k 并落盘可采单与禁售单审计台账 | `src/surgical_suture_recall/suture_recall_audit/recall_ledger.py` `src/surgical_suture_recall/suture_recall_audit/contracts.py` `src/surgical_suture_recall/suture_recall_audit/service.py` | `tests/test_suture_recall_audit.py` |
+| `请领禁售范围裁决` | 按请领用途与药监备查进度裁决闸门扫描范围，拆分本次召回与同版规则封禁批号 | `src/surgical_suture_recall/suture_requisition/scope_resolver.py` `src/surgical_suture_recall/suture_requisition/contracts.py` `src/surgical_suture_recall/suture_requisition/service.py` | `tests/test_suture_requisition.py` |
 
 ## 关键工程约束与不变量
 
@@ -28,3 +29,7 @@
 | INV-06 | 全部匹配批次被禁售或无库存规格导致 `relevant_skus` 为空集：显式标注 `EMPTY_RELEVANT_SET` 并分别汇总有效查询与空集查询 | `src/surgical_suture_recall/suture_recall_audit/recall_ledger.py:27` | `tests/test_suture_recall_audit.py::TestSutureRecallAudit::test_empty_relevant_set_safe_ndcg_recall` |
 | INV-07 | BM25 与致密向量量纲悬殊且首屏高频批号垄断目录曝光：Welford Z-Score + RRF 尺度不变融合结合 IPS/SNIPS 曝光纠偏 | `src/surgical_suture_recall/suture_ips_calibrator/ips_fusion.py:112` | `tests/test_suture_ips_calibrator.py::TestSutureIPSCalibrator::test_scale_invariance_and_ips_tail_recall` |
 | INV-08 | 上游 EtO 召回策略发布新版本后下游仍复用旧缓存命中结果：以 `(policy_version, policy_hash)` 作缓存键并在发布时主动清空下游缓存 | `src/surgical_suture_recall/needle_bm25_recall/sparse_matcher.py:80` | `tests/test_needle_bm25_recall.py::TestNeedleBM25Recall::test_policy_hash_cache_invalidation` |
+| INV-09 | 主/辅策略同时用于请领且辅助策略发布后主策略结果仍需复用：缓存键与失效广播按 `policy_id` 分域，仅淘汰同策略族内更旧版本条目 | `src/surgical_suture_recall/needle_bm25_recall/sparse_matcher.py:88` | `tests/test_suture_requisition.py::TestSutureRequisition::test_auxiliary_publish_keeps_primary_results_reusable` |
+| INV-10 | 并发切版时旧请领单携带旧版快照迟到完成：读路径非回退推进，旧版本只在自有缓存键下计算，绝不清空更新版本结果 | `src/surgical_suture_recall/eto_sterile_ban_gate/sterile_guard.py:162` | `tests/test_suture_requisition.py::TestSutureRequisition::test_stale_requisition_completion_does_not_invalidate_new_version` |
+| INV-11 | 策略切换失败（陈旧 `expected_version` 或非法区间）后保留上一版：拒单写入 `POLICY_SWITCH_REJECTED` 并记到实际生效版次，`policy_version_history` 支撑台账对账 | `src/surgical_suture_recall/sterile_policy_store/service.py:41` | `tests/test_suture_requisition.py::TestSutureRequisition::test_failed_switch_retains_previous_version_and_ledger_reconciles` |
+| INV-12 | 手术备线等不起全院逐批核对而药监备查必须覆盖非召回封禁批号：按请领用途与备查进度裁决禁售范围，已核实禁售范围随逐批核对进度扩张 | `src/surgical_suture_recall/suture_requisition/scope_resolver.py:46` | `tests/test_suture_requisition.py::TestSutureRequisition::test_audit_progress_gates_certified_scope` |

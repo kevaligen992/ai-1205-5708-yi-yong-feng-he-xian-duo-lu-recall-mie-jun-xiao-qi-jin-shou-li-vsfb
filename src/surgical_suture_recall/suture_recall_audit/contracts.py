@@ -59,3 +59,22 @@ class ProcurementAuditRecord:
     banned_lot_manifest: tuple[dict, ...]
     created_at: str
     diagnostics: dict[str, object] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class RequisitionAuditRecord:
+    """Requisition （请领） dual-manifest audit record with purpose, strategy, and ban scope."""
+
+    entry_id: str
+    requisition_id: str
+    department: str
+    purpose: str
+    strategy: str
+    ban_scope: str
+    policy_id: str
+    policy_version: int
+    policy_hash: str
+    eligible_procurement_list: tuple[dict, ...]
+    banned_lot_manifest: tuple[dict, ...]
+    created_at: str
+    diagnostics: dict[str, object] = field(default_factory=dict)

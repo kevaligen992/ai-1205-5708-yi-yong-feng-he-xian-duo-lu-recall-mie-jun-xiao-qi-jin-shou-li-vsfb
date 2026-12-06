@@ -35,6 +35,7 @@ class SutureIPSCalibratorService:
         policy_version: int = 1,
         policy_hash: str = "init",
         top_k: int = 8,
+        policy_id: str = "",
     ) -> CalibrationResult:
         """Fuse sparse/dense channels with Z-score+RRF+IPS and partition out banned lots."""
         return self._engine.fuse_and_calibrate(
@@ -46,11 +47,12 @@ class SutureIPSCalibratorService:
             policy_version=policy_version,
             policy_hash=policy_hash,
             top_k=top_k,
+            policy_id=policy_id,
         )
 
-    def invalidate_for_policy(self, policy_version: int, policy_hash: str) -> int:
+    def invalidate_for_policy(self, policy_id: str, policy_version: int, policy_hash: str) -> int:
         """Invalidate calibration cache upon EtO sterile policy updates."""
-        return self._engine.invalidate_for_policy(policy_version, policy_hash)
+        return self._engine.invalidate_for_policy(policy_id, policy_version, policy_hash)
 
     def logsumexp(self, logits: list[float], temperature: float = 1.0) -> float:
         """Expose stabilized LogSumExp primitive for verification and calibration."""

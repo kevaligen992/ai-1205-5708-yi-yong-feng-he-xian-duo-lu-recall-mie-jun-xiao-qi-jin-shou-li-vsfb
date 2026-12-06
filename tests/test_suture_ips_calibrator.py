@@ -146,7 +146,7 @@ class TestSutureIPSCalibrator(unittest.TestCase):
         self.assertEqual(r1.diagnostics.cache_status, ReasonCode.CACHE_MISS.value)
         self.assertEqual(r2.diagnostics.cache_status, ReasonCode.CACHE_HIT.value)
 
-        evicted = self.calibrator.invalidate_for_policy(2, "h2")
+        evicted = self.calibrator.invalidate_for_policy("", 2, "h2")
         self.assertEqual(evicted, 1)
         self.assertEqual(self.calibrator.cached_size, 0)
 
